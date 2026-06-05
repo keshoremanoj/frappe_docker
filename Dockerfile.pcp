@@ -1,0 +1,63 @@
+FROM frappe/erpnext:version-15
+
+# ── india_compliance (GST, e-invoicing for India) ─────────────────────────
+# Must be installed BEFORE pcprocess_customizations so its workspace links
+# are present when our nav sidebar API runs.
+USER frappe
+RUN git clone --depth 1 --branch version-15 \
+    https://github.com/resilient-tech/india-compliance.git \
+    /home/frappe/frappe-bench/apps/india_compliance && \
+    /home/frappe/frappe-bench/env/bin/pip install --no-cache-dir \
+        -e /home/frappe/frappe-bench/apps/india_compliance && \
+    cd /home/frappe/frappe-bench && bench build --app india_compliance
+
+# Copy the custom app into the bench apps directory
+COPY --chown=frappe:frappe pcprocess_erpnext_app/ /home/frappe/frappe-bench/apps/pcprocess_customizations/
+
+# Install additional Python dependencies and register the app using the bench
+# virtualenv — bench uses env/bin/python, NOT the system Python.
+RUN /home/frappe/frappe-bench/env/bin/pip install --no-cache-dir \
+    pandas \
+    numpy \
+    -e /home/frappe/frappe-bench/apps/pcprocess_customizations
+
+# Link the app's public folder into the bench assets directory so it is served
+# by nginx in the frontend container.  Every container uses this image, so the
+# symlink is present everywhere without a separate bench build step at runtime.
+# (bench build --app fails in build context because the app has no JS bundles.)
+RUN mkdir -p /home/frappe/frappe-bench/assets && \
+    ln -sf /home/frappe/frappe-bench/apps/pcprocess_customizations/pcprocess_customizations/public \
+           /home/frappe/frappe-bench/assets/pcprocess_customizations
+
+# Ensure the nav sidebar API endpoint is present (in case Docker cached an
+# older COPY layer that didn't include the updated api.py).
+RUN grep -q 'get_nav_sidebar_data' \
+        /home/frappe/frappe-bench/apps/pcprocess_customizations/pcprocess_customizations/api.py \
+    || cat >> /home/frappe/frappe-bench/apps/pcprocess_customizations/pcprocess_customizations/api.py << 'PYEOF'
+
+
+@frappe.whitelist()
+def get_nav_sidebar_data():
+    """Return workspace list and their links for the persistent nav sidebar."""
+    excluded = {
+        "Welcome Workspace", "Home", "Build", "Integrations",
+        "ERPNext Integrations", "ERPNext Settings", "Website", "Tools", "Users",
+    }
+    workspaces = [
+        w for w in frappe.get_all(
+            "Workspace",
+            fields=["name", "title", "sequence_id"],
+            filters={"public": 1, "is_hidden": 0},
+            order_by="sequence_id asc",
+        )
+        if w["name"] not in excluded
+    ]
+    links = frappe.get_all(
+        "Workspace Link",
+        fields=["parent", "label", "link_to", "type", "is_query_report", "idx"],
+        filters=[["type", "!=", "Card Break"], ["link_to", "is", "set"]],
+        order_by="parent asc, idx asc",
+        limit=2000,
+    )
+    return {"workspaces": workspaces, "links": links}
+PYEOF
